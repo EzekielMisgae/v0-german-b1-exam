@@ -1,42 +1,37 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-// Convert raw PCM audio data to WAV format
-// Gemini TTS returns 24kHz, 16-bit, mono PCM audio
-function pcmToWav(pcmBase64: string): string {
-  const pcmData = Buffer.from(pcmBase64, 'base64');
-  
+// Create WAV header for raw PCM audio
+// Gemini TTS returns audio/L16;codec=pcm;rate=24000 (24kHz, 16-bit linear PCM, mono)
+function createWavHeader(dataSize: number): Buffer {
   const sampleRate = 24000;
   const numChannels = 1;
   const bitsPerSample = 16;
   const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
   const blockAlign = numChannels * (bitsPerSample / 8);
-  const dataSize = pcmData.length;
   const headerSize = 44;
-  const fileSize = headerSize + dataSize - 8;
 
-  const wavBuffer = Buffer.alloc(headerSize + dataSize);
+  const header = Buffer.alloc(headerSize);
 
-  // RIFF header
-  wavBuffer.write('RIFF', 0);
-  wavBuffer.writeUInt32LE(fileSize, 4);
-  wavBuffer.write('WAVE', 8);
+  // RIFF chunk descriptor
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8);
 
-  // fmt subchunk
-  wavBuffer.write('fmt ', 12);
-  wavBuffer.writeUInt32LE(16, 16); // Subchunk1Size (16 for PCM)
-  wavBuffer.writeUInt16LE(1, 20); // AudioFormat (1 for PCM)
-  wavBuffer.writeUInt16LE(numChannels, 22);
-  wavBuffer.writeUInt32LE(sampleRate, 24);
-  wavBuffer.writeUInt32LE(byteRate, 28);
-  wavBuffer.writeUInt16LE(blockAlign, 32);
-  wavBuffer.writeUInt16LE(bitsPerSample, 34);
+  // fmt sub-chunk
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16); // Subchunk1Size for PCM
+  header.writeUInt16LE(1, 20); // AudioFormat (1 = PCM)
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
 
-  // data subchunk
-  wavBuffer.write('data', 36);
-  wavBuffer.writeUInt32LE(dataSize, 40);
-  pcmData.copy(wavBuffer, 44);
+  // data sub-chunk
+  header.write('data', 36);
+  header.writeUInt32LE(dataSize, 40);
 
-  return wavBuffer.toString('base64');
+  return header;
 }
 
 export async function POST(request: NextRequest) {
@@ -53,17 +48,16 @@ export async function POST(request: NextRequest) {
     }
 
     const apiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
-    console.log('[v0] API key configured:', !!apiKey);
+    console.log('[v0] API key configured:', !!apiKey, 'key starts with:', apiKey?.substring(0, 5));
     
     if (!apiKey) {
       return NextResponse.json(
-        { error: 'Gemini API key not configured' },
+        { error: 'Gemini API key not configured. Please add GOOGLE_GENERATIVE_AI_API_KEY in Settings > Vars.' },
         { status: 500 }
       );
     }
 
     // Call Google Gemini TTS API
-    // Using gemini-2.5-flash-preview-tts model with Kore voice (clear, professional)
     const response = await fetch(
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent',
       {
@@ -75,11 +69,7 @@ export async function POST(request: NextRequest) {
         body: JSON.stringify({
           contents: [
             {
-              parts: [
-                {
-                  text: text,
-                }
-              ]
+              parts: [{ text }]
             }
           ],
           generationConfig: {
@@ -87,7 +77,7 @@ export async function POST(request: NextRequest) {
             speechConfig: {
               voiceConfig: {
                 prebuiltVoiceConfig: {
-                  voiceName: 'Kore', // Clear, professional voice suitable for German language
+                  voiceName: 'Kore'
                 }
               }
             }
@@ -99,44 +89,55 @@ export async function POST(request: NextRequest) {
     console.log('[v0] Gemini API response status:', response.status);
 
     if (!response.ok) {
-      const errorData = await response.json();
-      console.error('[v0] Gemini TTS API error:', JSON.stringify(errorData));
+      const errorText = await response.text();
+      console.error('[v0] Gemini TTS API error:', errorText);
       
-      const errorMessage = errorData?.error?.message || 'Failed to generate speech';
-      return NextResponse.json(
-        { error: errorMessage },
-        { status: response.status }
-      );
+      try {
+        const errorData = JSON.parse(errorText);
+        const errorMessage = errorData?.error?.message || 'Failed to generate speech';
+        return NextResponse.json({ error: errorMessage }, { status: response.status });
+      } catch {
+        return NextResponse.json({ error: 'Failed to generate speech' }, { status: response.status });
+      }
     }
 
     const data = await response.json();
-    console.log('[v0] Gemini API response received, has candidates:', !!data?.candidates);
+    console.log('[v0] Gemini response has candidates:', !!data?.candidates);
     
-    const audioData = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    const mimeType = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.mimeType;
+    const inlineData = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+    const audioBase64 = inlineData?.data;
+    const mimeType = inlineData?.mimeType;
     
-    console.log('[v0] Audio mime type from API:', mimeType);
+    console.log('[v0] Audio mime type:', mimeType);
+    console.log('[v0] Audio data length:', audioBase64?.length);
     
-    if (!audioData) {
-      console.error('[v0] No audio data in Gemini response:', JSON.stringify(data));
+    if (!audioBase64) {
+      console.error('[v0] No audio data in response');
       return NextResponse.json(
         { error: 'No audio data received from TTS service' },
         { status: 500 }
       );
     }
 
-    // Convert raw PCM to WAV format for browser playback
-    // Gemini TTS returns raw PCM audio (24kHz, 16-bit, mono)
-    const wavBase64 = pcmToWav(audioData);
+    // Decode the base64 PCM audio data
+    const pcmData = Buffer.from(audioBase64, 'base64');
+    console.log('[v0] PCM data size:', pcmData.length, 'bytes');
+    
+    // Create WAV header and combine with PCM data
+    const wavHeader = createWavHeader(pcmData.length);
+    const wavBuffer = Buffer.concat([wavHeader, pcmData]);
+    
+    // Return as base64 data URL for the client
+    const wavBase64 = wavBuffer.toString('base64');
     const audioUrl = `data:audio/wav;base64,${wavBase64}`;
 
-    console.log('[v0] Audio generated successfully, size:', wavBase64.length);
+    console.log('[v0] WAV file created, total size:', wavBuffer.length, 'bytes');
 
     return NextResponse.json({ audioUrl });
   } catch (error) {
     console.error('[v0] TTS error:', error);
     return NextResponse.json(
-      { error: 'Internal server error' },
+      { error: error instanceof Error ? error.message : 'Internal server error' },
       { status: 500 }
     );
   }

@@ -33,11 +33,24 @@ export function useTextToSpeech() {
         audioRef.current.onplay = () => setIsPlaying(true);
         audioRef.current.onended = () => setIsPlaying(false);
         audioRef.current.onpause = () => setIsPlaying(false);
+        audioRef.current.onerror = (e) => {
+          console.error('[v0] Audio playback error:', e);
+          setError('Failed to play audio');
+          setIsPlaying(false);
+        };
       }
 
       audioRef.current.src = audioUrl;
-      audioRef.current.play();
-      setIsPlaying(true);
+      console.log('[v0] Audio URL set, attempting to play...');
+      
+      try {
+        await audioRef.current.play();
+        setIsPlaying(true);
+      } catch (playError) {
+        console.error('[v0] Audio play error:', playError);
+        setError('Failed to play audio - browser may require user interaction');
+        setIsPlaying(false);
+      }
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'Unknown error';
       setError(errorMessage);
