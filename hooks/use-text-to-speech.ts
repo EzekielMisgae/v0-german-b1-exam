@@ -14,7 +14,8 @@ function hashText(text: string): string {
   return hash.toString(36);
 }
 
-// Convert base64 PCM (big-endian, 16-bit) to AudioBuffer
+// Convert base64 PCM (big-endian, 16-bit signed) to AudioBuffer
+// Gemini TTS returns audio/L16 which is network byte order (big-endian)
 function pcmToAudioBuffer(
   pcmBase64: string, 
   sampleRate: number, 
@@ -27,25 +28,25 @@ function pcmToAudioBuffer(
     bytes[i] = binaryString.charCodeAt(i);
   }
 
-  // Convert big-endian 16-bit PCM to float32 samples
+  console.log('[v0] PCM data size:', bytes.length, 'bytes');
+  console.log('[v0] First 10 bytes:', Array.from(bytes.slice(0, 10)));
+
+  // Use DataView for proper endianness handling
+  const dataView = new DataView(bytes.buffer);
   const numSamples = bytes.length / 2;
   const audioBuffer = audioContext.createBuffer(1, numSamples, sampleRate);
   const channelData = audioBuffer.getChannelData(0);
 
   for (let i = 0; i < numSamples; i++) {
-    // Read as big-endian 16-bit signed integer
-    const high = bytes[i * 2];
-    const low = bytes[i * 2 + 1];
-    let sample = (high << 8) | low;
-    
-    // Convert to signed
-    if (sample >= 0x8000) {
-      sample -= 0x10000;
-    }
+    // Read as big-endian 16-bit signed integer (L16 = network byte order)
+    const sample = dataView.getInt16(i * 2, false); // false = big-endian
     
     // Normalize to -1.0 to 1.0
     channelData[i] = sample / 32768.0;
   }
+
+  console.log('[v0] Audio buffer created:', numSamples, 'samples at', sampleRate, 'Hz');
+  console.log('[v0] First 5 samples:', Array.from(channelData.slice(0, 5)));
 
   return audioBuffer;
 }
