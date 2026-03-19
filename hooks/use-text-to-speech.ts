@@ -1,86 +1,163 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useCallback } from 'react';
+
+// Client-side cache for audio buffers
+const clientAudioCache = new Map<string, AudioBuffer>();
+
+// Simple hash function for cache keys
+function hashText(text: string): string {
+  let hash = 0;
+  for (let i = 0; i < text.length; i++) {
+    const char = text.charCodeAt(i);
+    hash = ((hash << 5) - hash) + char;
+    hash = hash & hash;
+  }
+  return hash.toString(36);
+}
+
+// Convert base64 PCM (big-endian, 16-bit) to AudioBuffer
+function pcmToAudioBuffer(
+  pcmBase64: string, 
+  sampleRate: number, 
+  audioContext: AudioContext
+): AudioBuffer {
+  // Decode base64 to bytes
+  const binaryString = atob(pcmBase64);
+  const bytes = new Uint8Array(binaryString.length);
+  for (let i = 0; i < binaryString.length; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+
+  // Convert big-endian 16-bit PCM to float32 samples
+  const numSamples = bytes.length / 2;
+  const audioBuffer = audioContext.createBuffer(1, numSamples, sampleRate);
+  const channelData = audioBuffer.getChannelData(0);
+
+  for (let i = 0; i < numSamples; i++) {
+    // Read as big-endian 16-bit signed integer
+    const high = bytes[i * 2];
+    const low = bytes[i * 2 + 1];
+    let sample = (high << 8) | low;
+    
+    // Convert to signed
+    if (sample >= 0x8000) {
+      sample -= 0x10000;
+    }
+    
+    // Normalize to -1.0 to 1.0
+    channelData[i] = sample / 32768.0;
+  }
+
+  return audioBuffer;
+}
 
 export function useTextToSpeech() {
   const [isLoading, setIsLoading] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
 
-  const generateAndPlay = async (text: string) => {
+  const generateAndPlay = useCallback(async (text: string) => {
     try {
       setIsLoading(true);
       setError(null);
 
-      // Call our TTS API
-      const response = await fetch('/api/tts', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ text }),
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || 'Failed to generate speech');
+      // Stop any currently playing audio
+      if (sourceNodeRef.current) {
+        try {
+          sourceNodeRef.current.stop();
+        } catch {
+          // Ignore errors if already stopped
+        }
+        sourceNodeRef.current = null;
       }
 
-      const { audioUrl } = await response.json();
-
-      // Create or reuse audio element
-      if (!audioRef.current) {
-        audioRef.current = new Audio();
-        audioRef.current.onplay = () => setIsPlaying(true);
-        audioRef.current.onended = () => setIsPlaying(false);
-        audioRef.current.onpause = () => setIsPlaying(false);
-        audioRef.current.onerror = (e) => {
-          console.error('[v0] Audio playback error:', e);
-          setError('Failed to play audio');
-          setIsPlaying(false);
-        };
+      // Create or reuse AudioContext
+      if (!audioContextRef.current) {
+        audioContextRef.current = new AudioContext();
       }
 
-      audioRef.current.src = audioUrl;
-      console.log('[v0] Audio URL set, attempting to play...');
+      const audioContext = audioContextRef.current;
       
-      try {
-        await audioRef.current.play();
-        setIsPlaying(true);
-      } catch (playError) {
-        console.error('[v0] Audio play error:', playError);
-        setError('Failed to play audio - browser may require user interaction');
-        setIsPlaying(false);
+      // Resume context if suspended (browser autoplay policy)
+      if (audioContext.state === 'suspended') {
+        await audioContext.resume();
       }
+
+      const cacheKey = hashText(text);
+      let audioBuffer = clientAudioCache.get(cacheKey);
+
+      // If not in client cache, fetch from API
+      if (!audioBuffer) {
+        const response = await fetch('/api/tts', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ text }),
+        });
+
+        if (!response.ok) {
+          const errorData = await response.json();
+          throw new Error(errorData.error || 'Failed to generate speech');
+        }
+
+        const data = await response.json();
+        
+        if (!data.pcmBase64) {
+          throw new Error('No audio data received');
+        }
+
+        // Convert PCM to AudioBuffer
+        audioBuffer = pcmToAudioBuffer(data.pcmBase64, data.sampleRate, audioContext);
+
+        // Store in client cache
+        clientAudioCache.set(cacheKey, audioBuffer);
+      }
+
+      // Create and play source node
+      const sourceNode = audioContext.createBufferSource();
+      sourceNode.buffer = audioBuffer;
+      sourceNode.connect(audioContext.destination);
+      
+      sourceNode.onended = () => {
+        setIsPlaying(false);
+        sourceNodeRef.current = null;
+      };
+
+      sourceNodeRef.current = sourceNode;
+      sourceNode.start();
+      setIsPlaying(true);
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'Unknown error';
       setError(errorMessage);
-      console.error('[v0] TTS error:', err);
+      console.error('TTS error:', err);
     } finally {
       setIsLoading(false);
     }
-  };
+  }, []);
 
-  const stop = () => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.currentTime = 0;
+  const stop = useCallback(() => {
+    if (sourceNodeRef.current) {
+      try {
+        sourceNodeRef.current.stop();
+      } catch {
+        // Ignore errors if already stopped
+      }
+      sourceNodeRef.current = null;
       setIsPlaying(false);
     }
-  };
+  }, []);
 
-  const pause = () => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      setIsPlaying(false);
-    }
-  };
+  const pause = useCallback(() => {
+    // Web Audio API doesn't support pause directly, so we stop
+    stop();
+  }, [stop]);
 
-  const resume = () => {
-    if (audioRef.current) {
-      audioRef.current.play();
-      setIsPlaying(true);
-    }
-  };
+  const resume = useCallback(() => {
+    // Can't resume with Web Audio API buffer sources
+    // Would need to track position and recreate - not implemented
+  }, []);
 
   return {
     isLoading,
